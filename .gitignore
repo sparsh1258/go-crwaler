@@ -1,0 +1,15 @@
+# Binaries
+/crawler
+/crawler.exe
+*.exe
+*.out
+
+# Go
+/bin/
+/dist/
+vendor/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
