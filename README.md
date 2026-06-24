@@ -70,7 +70,7 @@ context-driven cancellation.
 ### The termination protocol (the interesting bit)
 
 ```go
-enqueue(url):   inFlight.Add(1); go func(){ frontier <- url }()
+enqueue(url):   if firstSeen(url) { inFlight.Add(1); go func(){ frontier <- url }() }
 worker:         for url := range frontier { process(url); inFlight.Done() }
 closer:         inFlight.Wait(); close(frontier)   // frontier is now provably empty
 ```
@@ -81,6 +81,11 @@ in-flight counter can only reach zero once every reachable page has been
 handled. At that instant the closer goroutine closes the frontier, the
 `for range` loops in the workers terminate, and a second goroutine closes the
 results channel. No sentinels, no polling, no `time.Sleep` guesswork.
+
+**Dedup happens at enqueue, not at fetch.** A URL is added to the frontier only
+the first time it is seen (guarded by the mutex-protected visited set). On a
+densely-linked site this is the difference between O(unique URLs) and O(links
+discovered) work in flight — see [Stress testing](#stress-testing--scalability).
 
 The enqueue send runs in its own goroutine on purpose: a worker that discovers
 100 links must never block trying to push them into a full queue that only the
@@ -178,6 +183,30 @@ a concurrent crawler:
 
 ---
 
+## Stress testing & scalability
+
+`internal/crawler/stress_test.go` drives the crawler against a synthetic
+**fully-connected** site (every page links to every other), the worst case for
+duplicate-link pressure, while sampling the live goroutine count.
+
+Deduplicating at **enqueue** rather than at **fetch** was the decisive
+optimization. Crawling a 300-page fully-connected graph (~90,000 link
+discoveries):
+
+| Dedup strategy            | Peak goroutines | Wall time |
+| ------------------------- | --------------: | --------: |
+| At fetch (one goroutine per *discovered* link) | **82,752** | 333 ms |
+| At enqueue (one task per *unique* URL)         | **336**    | 128 ms |
+
+Same correctness — every page fetched exactly once — at **~250× fewer
+goroutines** and ~2.5× faster. The suite also asserts **no goroutine leak**
+after the crawl returns (baseline restored once idle keep-alive connections are
+closed) and that a cancelled crawl unwinds promptly and cleanly.
+
+```bash
+go test ./... -run Stress -v      # prints the live peak-goroutine count
+```
+
 ## Project layout
 
 ```
@@ -205,8 +234,13 @@ go-crawler/
 - **Global rate limiter, not per-host.** A single token bucket is simple and
   sufficient for single-domain crawls. Per-host buckets would be the natural
   extension for polite multi-domain crawling.
-- **In-memory visited set.** Fine for the depth/breadth this tool targets. A
+- **In-memory visited set, deduped at enqueue.** Bounds in-flight work to the
+  number of *unique* URLs rather than links discovered (see Stress testing). A
   disk-backed or Bloom-filter set would be the move for web-scale frontiers.
+- **Conservative URL canonicalization.** `normalize` lowercases scheme/host,
+  drops the default port and fragment, and treats an empty path as `/`. It does
+  *not* collapse trailing slashes on non-root paths, since those can address
+  different resources.
 - **`internal/` package.** The crawler is a library first; the CLI is just one
   consumer of it, so it could be embedded in a larger service unchanged.
 

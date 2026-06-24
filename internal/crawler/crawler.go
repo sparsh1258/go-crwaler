@@ -120,21 +120,27 @@ func (c *Crawler) Crawl(ctx context.Context) []Result {
 	return out
 }
 
-// enqueue registers one task. The send runs in its own goroutine so a worker
-// discovering many links never blocks on a full queue (which would deadlock
-// against the very workers meant to drain it).
+// enqueue registers one task, but only the first time a URL is seen. Dedup
+// happens HERE, before the frontier grows, so a densely-linked site collapses
+// to one task per unique URL instead of one per discovered link — without it,
+// an n-page fully-connected site would spawn O(n^2) blocked goroutines.
+//
+// The send runs in its own goroutine so a worker discovering many links never
+// blocks on a full queue (which would deadlock against the very workers meant
+// to drain it).
 func (c *Crawler) enqueue(t task) {
+	if !c.markVisited(t.url) {
+		return // already queued or visited
+	}
 	c.inFlight.Add(1)
 	go func() { c.queue <- t }()
 }
 
-// process handles a single task: dedup, rate-limit, fetch, then fan out links.
+// process handles a single task: rate-limit, fetch, then fan out new links.
+// Deduplication already happened in enqueue, so every task here is unique work.
 func (c *Crawler) process(ctx context.Context, t task) {
 	if ctx.Err() != nil {
 		return // cancelled: drain the task quickly without doing work
-	}
-	if !c.markVisited(t.url) {
-		return // already seen
 	}
 	if err := c.limiter.wait(ctx); err != nil {
 		return
@@ -220,12 +226,26 @@ func (c *Crawler) shouldFollow(rawURL string) bool {
 	return true
 }
 
-// normalize strips the fragment so "/a" and "/a#section" dedup to one entry.
+// normalize canonicalizes a URL so equivalent links dedup to one entry:
+// it drops the fragment, lowercases scheme and host, removes the default
+// port, and treats an empty path as "/". This collapses "https://x.com",
+// "https://X.com:443/" and "https://x.com/#top" into a single key. Distinct
+// trailing slashes on non-root paths are deliberately preserved, since they
+// can legitimately address different resources.
 func normalize(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return rawURL
 	}
 	u.Fragment = ""
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	if (u.Scheme == "http" && strings.HasSuffix(u.Host, ":80")) ||
+		(u.Scheme == "https" && strings.HasSuffix(u.Host, ":443")) {
+		u.Host = u.Host[:strings.LastIndex(u.Host, ":")]
+	}
+	if u.Path == "" {
+		u.Path = "/"
+	}
 	return u.String()
 }
